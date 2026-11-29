@@ -18,6 +18,7 @@ import com.nuvio.app.features.home.filterReleasedItems
 import com.nuvio.app.features.home.stableKey
 import com.nuvio.app.features.trakt.TraktPublicListSourceResolver
 import com.nuvio.app.features.watchprogress.CurrentDateProvider
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -26,6 +27,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import nuvio.composeapp.generated.resources.Res
@@ -46,6 +48,7 @@ data class FolderTab(
     val catalogId: String = "",
     val genre: String? = null,
     val supportsPagination: Boolean = false,
+    val supportsSearch: Boolean = false,
     val items: List<MetaPreview> = emptyList(),
     val isLoading: Boolean = true,
     val isLoadingMore: Boolean = false,
@@ -92,7 +95,7 @@ data class FolderDetailUiState(
 }
 
 object FolderDetailRepository {
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val log = Logger.withTag("FolderDetailRepository")
 
     private val _uiState = MutableStateFlow(FolderDetailUiState())
@@ -102,15 +105,27 @@ object FolderDetailRepository {
     private var activeCollectionId: String? = null
     private var activeFolderId: String? = null
     private var activeShowCatalogType: Boolean? = null
+    private var activeSources: List<ResolvedCollectionCatalog?> = emptyList()
 
     fun initialize(collectionId: String, folderId: String) {
         val current = _uiState.value
         val showCatalogType = HomeCatalogSettingsRepository.snapshot().showCatalogType
+        val collection = CollectionRepository.getCollection(collectionId)
+        val folder = collection?.folders?.find { it.id == folderId }
+        val sources = folder?.resolvedSources.orEmpty()
+        val addons = AddonRepository.uiState.value.addons
+        val resolvedSources = sources.map { source ->
+            source.addonCatalogSource()?.let { addons.findCollectionCatalog(it) }
+        }
         if (
             activeCollectionId == collectionId &&
             activeFolderId == folderId &&
             activeShowCatalogType == showCatalogType &&
-            current.folder?.id == folderId &&
+            current.folder == folder &&
+            current.collectionTitle == collection?.title &&
+            current.viewMode == collection?.folderViewMode &&
+            current.showAllTab == (collection?.showAllTab == true && sources.size > 1) &&
+            activeSources == resolvedSources &&
             current.tabs.isNotEmpty()
         ) {
             return
@@ -120,22 +135,14 @@ object FolderDetailRepository {
         activeCollectionId = collectionId
         activeFolderId = folderId
         activeShowCatalogType = showCatalogType
+        activeSources = resolvedSources
 
-        val collection = CollectionRepository.getCollection(collectionId)
-        if (collection == null) {
+        if (collection == null || folder == null) {
             _uiState.value = FolderDetailUiState(isLoading = false)
             return
         }
 
-        val folder = collection.folders.find { it.id == folderId }
-        if (folder == null) {
-            _uiState.value = FolderDetailUiState(isLoading = false)
-            return
-        }
-
-        val sources = folder.resolvedSources
         val showAll = collection.showAllTab && sources.size > 1
-        val addons = AddonRepository.uiState.value.addons
 
         val tabs = buildList {
             if (showAll) {
@@ -193,7 +200,7 @@ object FolderDetailRepository {
                     )
                 } else {
                     val catalogSource = source.addonCatalogSource() ?: return@forEachIndexed
-                    val resolvedCatalog = addons.findCollectionCatalog(catalogSource)
+                    val resolvedCatalog = resolvedSources[sourceIndex]
                     val addon = resolvedCatalog?.addon
                     val catalog = resolvedCatalog?.catalog
                     val typeLabel = localizedMediaTypeLabel(catalogSource.type)
@@ -213,9 +220,15 @@ object FolderDetailRepository {
                             sourceKey = source.catalogRouteKey(),
                             manifestUrl = addon?.manifestUrl,
                             type = catalogSource.type,
-                            catalogId = catalogSource.catalogId,
+                            catalogId = catalog?.id ?: catalogSource.catalogId,
                             genre = catalogSource.genre,
                             supportsPagination = catalog?.supportsPagination() == true,
+                            supportsSearch = catalog?.extra?.let { extra ->
+                                extra.any { it.name == "search" } && extra.none {
+                                    it.isRequired && it.name != "search" &&
+                                        !(it.name == "genre" && !catalogSource.genre.isNullOrBlank())
+                                }
+                            } == true,
                             isLoading = true,
                         ),
                     )
@@ -228,34 +241,31 @@ object FolderDetailRepository {
             collectionTitle = collection.title,
             viewMode = collection.folderViewMode,
             tabs = tabs,
-            selectedTabIndex = 0,
+            selectedTabIndex = if (current.folder?.id == folderId) {
+                current.selectedTabIndex.coerceIn(0, tabs.lastIndex.coerceAtLeast(0))
+            } else 0,
             isLoading = true,
             showAllTab = showAll,
         )
 
-        // Load catalog data for each source
-        sources.forEachIndexed { sourceIndex, source ->
-            val tabIndex = if (showAll) sourceIndex + 1 else sourceIndex
-            val catalogSource = source.addonCatalogSource()
-            val resolvedCatalog = catalogSource?.let { addons.findCollectionCatalog(it) }
-            if (!source.isTmdb && !source.isTrakt && resolvedCatalog == null) {
-                updateTab(tabIndex) {
+        tabs.forEachIndexed { index, tab ->
+            if (tab.isAllTab) return@forEachIndexed
+            val source = tab.source ?: return@forEachIndexed
+            if (!source.isTmdb && !source.isTrakt && tab.manifestUrl == null) {
+                updateTab(index) {
                     it.copy(
                         isLoading = false,
                         error = runBlocking {
-                            getString(Res.string.collections_folder_addon_not_found, catalogSource?.addonId.orEmpty())
+                            getString(Res.string.collections_folder_addon_not_found, source.addonCatalogSource()?.addonId.orEmpty())
                         },
                     )
                 }
-                return@forEachIndexed
+            } else {
+                loadTabPage(index, reset = true)
             }
-
-            loadTabPage(tabIndex, reset = true)
         }
-
-        // If no sources, mark as done
-        if (sources.isEmpty()) {
-            _uiState.value = _uiState.value.copy(isLoading = false)
+        if (tabs.none { !it.isAllTab }) {
+            _uiState.value = _uiState.value.copy(tabs = emptyList(), isLoading = false)
         }
     }
 
@@ -269,23 +279,16 @@ object FolderDetailRepository {
         activeCollectionId = null
         activeFolderId = null
         activeShowCatalogType = null
+        activeSources = emptyList()
         _uiState.value = FolderDetailUiState()
     }
 
-    fun loadMoreSelectedTab() {
-        val current = _uiState.value
-        val selectedTab = current.selectedTab ?: return
-        if (selectedTab.isAllTab) {
-            current.tabs.forEachIndexed { index, tab ->
-                if (!tab.isAllTab && tab.canLoadMore && !tab.isLoading && !tab.isLoadingMore) {
-                    loadTabPage(index, reset = false)
-                }
+    fun loadMoreTabs(indices: List<Int>) {
+        indices.forEach { index ->
+            val tab = _uiState.value.tabs.getOrNull(index) ?: return@forEach
+            if (tab.canLoadMore && !tab.isLoading && !tab.isLoadingMore) {
+                loadTabPage(index, reset = false)
             }
-            return
-        }
-
-        if (selectedTab.canLoadMore && !selectedTab.isLoading && !selectedTab.isLoadingMore) {
-            loadTabPage(current.selectedTabIndex, reset = false)
         }
     }
 
@@ -297,7 +300,7 @@ object FolderDetailRepository {
 
             val allDone = updatedTabs.none { !it.isAllTab && it.isLoading }
             current.copy(
-                tabs = updatedTabs,
+                tabs = updatedTabs.withCombinedFolderTab(),
                 isLoading = !allDone,
             )
         }
@@ -359,6 +362,7 @@ object FolderDetailRepository {
                     repo.ensureLoaded()
                     repo.patternForScreen(com.nuvio.app.core.poster.CustomPosterScreen.COLLECTIONS)
                 }
+                ensureActive()
                 updateTab(index) { tab ->
                     val mergedItems = if (reset) {
                         page.items
@@ -384,64 +388,23 @@ object FolderDetailRepository {
                         error = null,
                     )
                 }
-                rebuildAllTab()
             }.onFailure { error ->
+                if (error is CancellationException) throw error
                 log.e(error) { "Failed to load source ${currentTab.catalogId}" }
                 updateTab(index) { tab ->
                     tab.copy(
                         isLoading = false,
                         isLoadingMore = false,
-                        nextSkip = if (reset) null else tab.nextSkip,
+                        nextSkip = null,
                         error = error.message,
                     )
                 }
-                rebuildAllTab()
             }
         }
         loadJobs[index] = job
     }
 
-    private fun rebuildAllTab() {
-        val current = _uiState.value
-        if (!current.showAllTab) return
-        val sourceTabs = current.tabs.filter { !it.isAllTab }
-
-        // Round-robin merge
-        val merged = mutableListOf<MetaPreview>()
-        val seenKeys = mutableSetOf<String>()
-        val iterators = sourceTabs.map { it.items.iterator() }
-        var hasMore = true
-        while (hasMore) {
-            hasMore = false
-            for (iterator in iterators) {
-                if (iterator.hasNext()) {
-                    val item = iterator.next()
-                    if (seenKeys.add(item.stableKey())) {
-                        merged.add(item)
-                    }
-                    hasMore = true
-                }
-            }
-        }
-
-        val updatedTabs = current.tabs.toMutableList()
-        val allTabIndex = updatedTabs.indexOfFirst { it.isAllTab }
-        if (allTabIndex >= 0) {
-            val hasInitialLoads = sourceTabs.any { it.isLoading }
-            val hasLoadMore = sourceTabs.any { it.isLoadingMore }
-            val errorMessage = sourceTabs.firstOrNull { it.error != null }?.error
-            updatedTabs[allTabIndex] = updatedTabs[allTabIndex].copy(
-                items = merged,
-                isLoading = hasInitialLoads,
-                isLoadingMore = hasLoadMore,
-                error = errorMessage.takeIf { merged.isEmpty() },
-            )
-        }
-        _uiState.value = current.copy(tabs = updatedTabs)
-    }
-
-    fun getCatalogSectionsForRows(): List<HomeCatalogSection> {
-        val current = _uiState.value
+    fun getCatalogSectionsForRows(current: FolderDetailUiState): List<HomeCatalogSection> {
         val folder = current.folder ?: return emptyList()
         val collectionId = activeCollectionId ?: return emptyList()
 
@@ -477,6 +440,31 @@ object FolderDetailRepository {
                 hasMore = tab.canLoadMore,
             )
         }
+    }
+}
+
+internal fun List<FolderTab>.withCombinedFolderTab(): List<FolderTab> {
+    if (none { it.isAllTab }) return this
+    val sources = filterNot { it.isAllTab }
+    val items = buildList {
+        val seen = mutableSetOf<String>()
+        val iterators = sources.map { it.items.iterator() }
+        while (iterators.any { it.hasNext() }) {
+            iterators.forEach { iterator ->
+                if (iterator.hasNext()) {
+                    val item = iterator.next()
+                    if (seen.add(item.stableKey())) add(item)
+                }
+            }
+        }
+    }
+    return map { tab ->
+        if (!tab.isAllTab) tab else tab.copy(
+            items = items,
+            isLoading = sources.any { it.isLoading },
+            isLoadingMore = sources.any { it.isLoadingMore },
+            error = sources.firstNotNullOfOrNull { it.error }.takeIf { items.isEmpty() },
+        )
     }
 }
 

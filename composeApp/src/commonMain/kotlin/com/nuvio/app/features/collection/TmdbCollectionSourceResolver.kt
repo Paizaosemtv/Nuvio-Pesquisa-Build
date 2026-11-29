@@ -19,6 +19,7 @@ import nuvio.composeapp.generated.resources.collections_tmdb_collection_not_foun
 import nuvio.composeapp.generated.resources.collections_tmdb_company_not_found
 import nuvio.composeapp.generated.resources.collections_tmdb_discover_no_data
 import nuvio.composeapp.generated.resources.collections_tmdb_list_not_found
+import nuvio.composeapp.generated.resources.collections_folder_tmdb_api_key_required
 import nuvio.composeapp.generated.resources.collections_tmdb_missing_collection_id
 import nuvio.composeapp.generated.resources.collections_tmdb_missing_list_id
 import nuvio.composeapp.generated.resources.collections_tmdb_missing_person_id
@@ -35,6 +36,7 @@ object TmdbCollectionSourceResolver {
     suspend fun resolve(source: CollectionSource, page: Int = 1): CatalogPage = withContext(Dispatchers.Default) {
         val settings = TmdbSettingsRepository.snapshot()
         val apiKey = TmdbSettingsRepository.effectiveApiKey()
+        if (apiKey.isBlank()) error(getString(Res.string.collections_folder_tmdb_api_key_required))
         val language = normalizeTmdbLanguage(settings.language)
         val sourceType = source.tmdbType()
 

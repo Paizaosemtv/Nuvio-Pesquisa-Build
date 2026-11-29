@@ -22,6 +22,12 @@ import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.lazy.items
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.LocalRippleConfiguration
 import com.nuvio.app.core.ui.NuvioLoadingIndicator
 import androidx.compose.material3.MaterialTheme
@@ -30,16 +36,22 @@ import androidx.compose.material3.Tab
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.key
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
@@ -50,11 +62,14 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import coil3.compose.AsyncImage
+import com.nuvio.app.core.ui.NuvioInputField
 import com.nuvio.app.core.ui.NuvioPosterCard
 import com.nuvio.app.core.ui.NuvioPosterShape
 import com.nuvio.app.core.ui.NuvioScreenHeader
 import com.nuvio.app.core.ui.nuvioSafeBottomPadding
 import com.nuvio.app.core.ui.withDuplicateSafeLazyKeys
+import com.nuvio.app.features.catalog.CatalogStateRepository
+import com.nuvio.app.features.catalog.CatalogTarget
 import com.nuvio.app.features.home.HomeCatalogSection
 import com.nuvio.app.features.home.MetaPreview
 import com.nuvio.app.features.home.PosterShape
@@ -64,13 +79,11 @@ import com.nuvio.app.features.home.components.HomeCatalogRowSection
 import com.nuvio.app.features.watched.WatchedRepository
 import com.nuvio.app.features.watching.application.WatchingState
 import com.nuvio.app.navigation.LocalUseNativeNavigation
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.map
-import nuvio.composeapp.generated.resources.Res
-import nuvio.composeapp.generated.resources.collections_folder_empty_items
-import nuvio.composeapp.generated.resources.collections_folder_not_found
-import nuvio.composeapp.generated.resources.collections_tab_all
+import nuvio.composeapp.generated.resources.*
 import org.jetbrains.compose.resources.stringResource
 
 private val FolderCoverHeight = 176.dp
@@ -81,7 +94,46 @@ fun FolderDetailScreen(
     onCatalogClick: (HomeCatalogSection) -> Unit,
     onPosterClick: (MetaPreview) -> Unit,
 ) {
-    val uiState by FolderDetailRepository.uiState.collectAsState()
+    val browseState by FolderDetailRepository.uiState.collectAsState()
+    var searchOpen by rememberSaveable { mutableStateOf(false) }
+    var searchText by rememberSaveable { mutableStateOf("") }
+    val query = searchText.trim()
+    val selectedTab = browseState.selectedTab
+    val visibleIndices = if (browseState.viewMode == FolderViewMode.TABBED_GRID && selectedTab?.isAllTab == false) {
+        listOf(browseState.selectedTabIndex)
+    } else {
+        browseState.tabs.indices.filter { !browseState.tabs[it].isAllTab }
+    }
+    val remoteRepositories = mutableMapOf<Int, CatalogStateRepository>()
+    val displayedTabs = if (query.isEmpty()) browseState.tabs else {
+        browseState.tabs.mapIndexed { index, tab ->
+            val manifestUrl = tab.manifestUrl
+            if (tab.supportsSearch && manifestUrl != null && index in visibleIndices) {
+                val target = CatalogTarget.Addon(
+                    manifestUrl = manifestUrl,
+                    contentType = tab.type,
+                    catalogId = tab.catalogId,
+                    genre = tab.genre,
+                    supportsPagination = tab.supportsPagination,
+                )
+                key(browseState.folder?.id, tab.sourceKey, index, target) {
+                    val repository = remember { CatalogStateRepository() }
+                    remoteRepositories[index] = repository
+                    searchFolderCatalog(tab, repository, target, query)
+                }
+            } else {
+                tab.copy(items = tab.items.filter { it.name.contains(query, ignoreCase = true) })
+            }
+        }.withCombinedFolderTab()
+    }
+    val uiState = browseState.copy(
+        tabs = displayedTabs,
+        isLoading = visibleIndices.any { displayedTabs[it].isLoading } || browseState.isLoading,
+    )
+    val loadMore = {
+        remoteRepositories.values.forEach { it.loadMore() }
+        FolderDetailRepository.loadMoreTabs(visibleIndices.filterNot { it in remoteRepositories })
+    }
     val watchedUiState by remember {
         WatchedRepository.ensureLoaded()
         WatchedRepository.uiState
@@ -143,6 +195,21 @@ fun FolderDetailScreen(
             )
         }
 
+        val searchAction: @Composable androidx.compose.foundation.layout.RowScope.() -> Unit = {
+            if (folder != null) {
+                IconButton(onClick = {
+                    searchOpen = !searchOpen
+                    if (!searchOpen) searchText = ""
+                }) {
+                    Icon(
+                        imageVector = if (searchOpen) Icons.Rounded.Close else Icons.Rounded.Search,
+                        contentDescription = stringResource(
+                            if (searchOpen) Res.string.action_close else Res.string.catalog_search_placeholder,
+                        ),
+                    )
+                }
+            }
+        }
         if (!useNativeNavigation) {
             NuvioScreenHeader(
                 title = folder?.title ?: uiState.collectionTitle,
@@ -150,7 +217,31 @@ fun FolderDetailScreen(
                 includeStatusBarPadding = coverImageUrl == null,
                 topPadding = if (coverImageUrl != null) statusBarTop * heroCollapseFraction else null,
                 onBack = onBack,
+                actions = searchAction,
             )
+        } else if (folder != null) {
+            androidx.compose.foundation.layout.Row(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+                horizontalArrangement = Arrangement.End,
+                content = searchAction,
+            )
+        }
+        if (searchOpen && folder != null) {
+            val focusRequester = remember { FocusRequester() }
+            NuvioInputField(
+                value = searchText,
+                onValueChange = { searchText = it },
+                placeholder = stringResource(Res.string.catalog_search_placeholder),
+                modifier = Modifier.padding(horizontal = 16.dp).focusRequester(focusRequester),
+                trailingContent = if (searchText.isNotEmpty()) {
+                    {
+                        IconButton(onClick = { searchText = "" }) {
+                            Icon(Icons.Rounded.Close, stringResource(Res.string.compose_search_clear))
+                        }
+                    }
+                } else null,
+            )
+            LaunchedEffect(focusRequester) { focusRequester.requestFocus() }
         }
 
         if (folder == null && !uiState.isLoading) {
@@ -170,6 +261,8 @@ fun FolderDetailScreen(
         when (uiState.viewMode) {
             FolderViewMode.TABBED_GRID -> TabbedGridContent(
                 uiState = uiState,
+                query = query,
+                onLoadMore = loadMore,
                 watchedKeys = watchedUiState.watchedKeys,
                 modifier = Modifier.weight(1f).then(contentModifier),
                 onTabSelected = { FolderDetailRepository.selectTab(it) },
@@ -177,6 +270,8 @@ fun FolderDetailScreen(
             )
             FolderViewMode.ROWS -> RowsContent(
                 uiState = uiState,
+                query = query,
+                onLoadMore = loadMore,
                 watchedKeys = watchedUiState.watchedKeys,
                 modifier = Modifier.weight(1f).then(contentModifier),
                 onCatalogClick = onCatalogClick,
@@ -184,6 +279,8 @@ fun FolderDetailScreen(
             )
             FolderViewMode.FOLLOW_LAYOUT -> RowsContent(
                 uiState = uiState,
+                query = query,
+                onLoadMore = loadMore,
                 watchedKeys = watchedUiState.watchedKeys,
                 modifier = Modifier.weight(1f).then(contentModifier),
                 onCatalogClick = onCatalogClick,
@@ -191,6 +288,36 @@ fun FolderDetailScreen(
             )
         }
     }
+}
+
+@Composable
+private fun searchFolderCatalog(
+    tab: FolderTab,
+    repository: CatalogStateRepository,
+    target: CatalogTarget.Addon,
+    query: String,
+): FolderTab {
+    val result by repository.uiState.collectAsState()
+    var submitted by remember(repository) { mutableStateOf("") }
+    DisposableEffect(repository) {
+        onDispose { repository.clear() }
+    }
+    LaunchedEffect(repository, query) {
+        delay(300)
+        repository.load(target = target, search = query)
+        submitted = query
+    }
+    if (submitted != query) {
+        return tab.copy(items = emptyList(), isLoading = true, isLoadingMore = false, nextSkip = null, error = null)
+    }
+    return tab.copy(
+        items = result.items,
+        isLoading = result.isLoading && result.items.isEmpty(),
+        isLoadingMore = result.isLoading && result.items.isNotEmpty(),
+        supportsPagination = result.canLoadMore,
+        nextSkip = result.nextSkip,
+        error = result.errorMessage,
+    )
 }
 
 @Composable
@@ -212,6 +339,8 @@ private fun FolderCoverImage(
 @Composable
 private fun TabbedGridContent(
     uiState: FolderDetailUiState,
+    query: String,
+    onLoadMore: () -> Unit,
     watchedKeys: Set<String>,
     modifier: Modifier = Modifier,
     onTabSelected: (Int) -> Unit,
@@ -219,7 +348,12 @@ private fun TabbedGridContent(
 ) {
     val gridState = rememberLazyGridState()
 
-    LaunchedEffect(gridState, uiState.selectedTabIndex, uiState.selectedTabCanLoadMore, uiState.selectedTabIsLoadingMore) {
+    LaunchedEffect(query) {
+        if (query.isNotEmpty()) gridState.scrollToItem(0)
+    }
+
+    LaunchedEffect(gridState, query, uiState.selectedTabIndex, uiState.selectedTabCanLoadMore, uiState.selectedTabIsLoadingMore) {
+        if (query.isNotEmpty()) return@LaunchedEffect
         snapshotFlow { gridState.layoutInfo }
             .map { layoutInfo ->
                 val lastVisible = layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1
@@ -228,7 +362,7 @@ private fun TabbedGridContent(
             .distinctUntilChanged()
             .filter { it && uiState.selectedTabCanLoadMore && !uiState.selectedTabIsLoadingMore }
             .collect {
-                FolderDetailRepository.loadMoreSelectedTab()
+                onLoadMore()
             }
     }
 
@@ -266,8 +400,11 @@ private fun TabbedGridContent(
 
         Spacer(modifier = Modifier.height(8.dp))
 
-        val selectedTab = uiState.tabs.getOrNull(uiState.selectedTabIndex)
-        if (selectedTab == null) return
+        val selectedTab = uiState.selectedTab
+        if (selectedTab == null) {
+            if (uiState.isLoading) LoadingIndicator() else EmptyMessage()
+            return
+        }
 
         BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
             val columns = remember(maxWidth) { folderDetailGridColumnsForWidth(maxWidth) }
@@ -275,7 +412,12 @@ private fun TabbedGridContent(
             when {
                 selectedTab.isLoading && selectedTab.items.isEmpty() -> LoadingIndicator()
                 selectedTab.error != null && selectedTab.items.isEmpty() -> ErrorMessage(selectedTab.error)
-                selectedTab.items.isEmpty() -> EmptyMessage()
+                selectedTab.items.isEmpty() -> Column {
+                    if (query.isNotEmpty() && uiState.selectedTabCanLoadMore) {
+                        FolderSearchLoadMore(onLoadMore)
+                    }
+                    EmptyMessage(isSearching = query.isNotEmpty())
+                }
                 else -> {
                     LazyVerticalGrid(
                         columns = GridCells.Fixed(columns),
@@ -308,6 +450,9 @@ private fun TabbedGridContent(
                             )
                         }
 
+                        if (query.isNotEmpty() && uiState.selectedTabCanLoadMore && !uiState.selectedTabIsLoadingMore) {
+                            item(span = { GridItemSpan(maxLineSpan) }) { FolderSearchLoadMore(onLoadMore) }
+                        }
                         if (uiState.selectedTabIsLoadingMore) {
                             item(span = { GridItemSpan(maxLineSpan) }) {
                                 PaginationLoadingFooter()
@@ -323,12 +468,14 @@ private fun TabbedGridContent(
 @Composable
 private fun RowsContent(
     uiState: FolderDetailUiState,
+    query: String,
+    onLoadMore: () -> Unit,
     watchedKeys: Set<String>,
     modifier: Modifier = Modifier,
     onCatalogClick: (HomeCatalogSection) -> Unit,
     onPosterClick: (MetaPreview) -> Unit,
 ) {
-    val sections = FolderDetailRepository.getCatalogSectionsForRows()
+    val sections = FolderDetailRepository.getCatalogSectionsForRows(uiState)
 
     if (uiState.isLoading && sections.isEmpty()) {
         LoadingIndicator()
@@ -336,7 +483,13 @@ private fun RowsContent(
     }
 
     if (sections.isEmpty() && !uiState.isLoading) {
-        EmptyMessage()
+        val error = uiState.tabs.firstNotNullOfOrNull { it.error }
+        Column(modifier = modifier) {
+            if (query.isNotEmpty() && uiState.tabs.any { !it.isAllTab && it.canLoadMore }) {
+                FolderSearchLoadMore(onLoadMore)
+            }
+            if (error == null) EmptyMessage(isSearching = query.isNotEmpty()) else ErrorMessage(error)
+        }
         return
     }
 
@@ -354,8 +507,8 @@ private fun RowsContent(
             val section = keyedSection.value
             HomeCatalogRowSection(
                 section = section,
-                entries = section.items.take(18),
-                onViewAllClick = if (section.canOpenCatalog(18)) {
+                entries = if (query.isNotEmpty()) section.items else section.items.take(18),
+                onViewAllClick = if (query.isEmpty() && section.canOpenCatalog(18)) {
                     { onCatalogClick(section) }
                 } else {
                     null
@@ -363,6 +516,18 @@ private fun RowsContent(
                 watchedKeys = watchedKeys,
                 onPosterClick = { onPosterClick(it) },
             )
+        }
+        if (query.isNotEmpty() && uiState.tabs.any { !it.isAllTab && it.canLoadMore && !it.isLoadingMore }) {
+            item { FolderSearchLoadMore(onLoadMore) }
+        }
+    }
+}
+
+@Composable
+private fun FolderSearchLoadMore(onLoadMore: () -> Unit) {
+    Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+        TextButton(onClick = onLoadMore) {
+            Text(stringResource(Res.string.catalog_search_load_more))
         }
     }
 }
@@ -418,13 +583,15 @@ private fun ErrorMessage(error: String) {
 }
 
 @Composable
-private fun EmptyMessage() {
+private fun EmptyMessage(isSearching: Boolean = false) {
     Box(
         modifier = Modifier.fillMaxSize().padding(32.dp),
         contentAlignment = Alignment.Center,
     ) {
         Text(
-            text = stringResource(Res.string.collections_folder_empty_items),
+            text = stringResource(
+                if (isSearching) Res.string.catalog_search_no_matches else Res.string.collections_folder_empty_items,
+            ),
             style = MaterialTheme.typography.bodyLarge,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             textAlign = TextAlign.Center,

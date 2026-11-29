@@ -1,5 +1,6 @@
 package com.nuvio.app
 
+import com.nuvio.app.features.addons.AddonRepository
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -156,7 +157,10 @@ internal fun FolderDestination(
 ) {
     val onBack = rememberGuardedPopBackStack(navController, route)
     LaunchedEffect(route.collectionId, route.folderId) {
-        FolderDetailRepository.initialize(route.collectionId, route.folderId)
+        CollectionRepository.initialize()
+        AddonRepository.initialize()
+        kotlinx.coroutines.flow.combine(CollectionRepository.collections, AddonRepository.uiState) { _, _ -> Unit }
+            .collect { FolderDetailRepository.initialize(route.collectionId, route.folderId) }
     }
     FolderDetailScreen(
         onBack = onBack,

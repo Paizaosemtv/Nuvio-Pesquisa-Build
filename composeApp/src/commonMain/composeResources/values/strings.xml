@@ -2577,4 +2577,5 @@
     <string name="catalog_search_placeholder">Search this catalog</string>
     <string name="catalog_search_no_matches">No titles match your search.</string>
     <string name="catalog_search_load_more">Load more titles</string>
+    <string name="collections_folder_tmdb_api_key_required">This catalog needs a TMDB API key. Add your key in the TMDB settings.</string>
 </resources>

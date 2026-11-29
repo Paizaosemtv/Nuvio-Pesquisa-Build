@@ -2559,4 +2559,5 @@
     <string name="catalog_search_placeholder">Buscar neste catálogo</string>
     <string name="catalog_search_no_matches">Nenhum título corresponde à busca.</string>
     <string name="catalog_search_load_more">Carregar mais títulos</string>
+    <string name="collections_folder_tmdb_api_key_required">Este catálogo precisa de uma chave de API do TMDB. Adicione sua chave nas configurações do TMDB.</string>
 </resources>
