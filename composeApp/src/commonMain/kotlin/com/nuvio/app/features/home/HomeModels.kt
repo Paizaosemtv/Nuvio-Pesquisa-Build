@@ -49,7 +49,8 @@ data class HomeCatalogSection(
 )
 
 fun HomeCatalogSection.canOpenCatalog(previewLimit: Int): Boolean =
-    availableItemCount > previewLimit || hasMore
+    availableItemCount > previewLimit || hasMore ||
+        (items.isNotEmpty() && (target.contentType == "movie" || target.contentType == "series"))
 
 data class HomeUiState(
     val isLoading: Boolean = false,

@@ -27,10 +27,24 @@ class HomeCatalogSectionTest {
     }
 
     @Test
-    fun `cannot open catalog when section fits preview and has no more pages`() {
+    fun `can open small movie and series catalogs to search them`() {
+        for (contentType in listOf("movie", "series")) {
+            val section = section(
+                availableItemCount = 11,
+                hasMore = false,
+                contentType = contentType,
+            )
+
+            assertTrue(section.canOpenCatalog(previewLimit = 18))
+        }
+    }
+
+    @Test
+    fun `cannot open a small catalog of another content type`() {
         val section = section(
             availableItemCount = 11,
             hasMore = false,
+            contentType = "tv",
         )
 
         assertFalse(section.canOpenCatalog(previewLimit = 18))
@@ -39,6 +53,7 @@ class HomeCatalogSectionTest {
     private fun section(
         availableItemCount: Int,
         hasMore: Boolean,
+        contentType: String = "movie",
     ): HomeCatalogSection =
         HomeCatalogSection(
             key = "addon:movie:popular",
@@ -47,14 +62,14 @@ class HomeCatalogSectionTest {
             addonName = "Addon",
             target = CatalogTarget.Addon(
                 manifestUrl = "https://example.com/manifest.json",
-                contentType = "movie",
+                contentType = contentType,
                 catalogId = "popular",
                 supportsPagination = hasMore,
             ),
             items = listOf(
                 MetaPreview(
                     id = "tt1",
-                    type = "movie",
+                    type = contentType,
                     name = "Movie",
                 ),
             ),
