@@ -23,19 +23,29 @@ import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import com.nuvio.app.core.ui.NuvioBackButton
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.text.font.FontWeight
@@ -49,6 +59,7 @@ import com.nuvio.app.core.network.NetworkStatusRepository
 import com.nuvio.app.core.ui.NuvioCardDepthSurface
 import coil3.compose.AsyncImage
 import com.nuvio.app.core.format.formatReleaseDateForDisplay
+import com.nuvio.app.core.ui.NuvioInputField
 import com.nuvio.app.core.ui.NuvioLoadingIndicator
 import com.nuvio.app.core.ui.NuvioNetworkOfflineCard
 import com.nuvio.app.core.ui.NuvioPosterWatchedOverlay
@@ -58,6 +69,7 @@ import com.nuvio.app.core.ui.nuvioSafeBottomPadding
 import com.nuvio.app.core.ui.posterCardClickable
 import com.nuvio.app.core.ui.rememberPosterCardStyleUiState
 import com.nuvio.app.core.ui.withDuplicateSafeLazyKeys
+import com.nuvio.app.features.addons.AddonRepository
 import com.nuvio.app.features.home.MetaPreview
 import com.nuvio.app.features.home.HomeCatalogSettingsRepository
 import com.nuvio.app.features.home.PosterShape
@@ -66,6 +78,7 @@ import com.nuvio.app.features.home.stableKey
 import com.nuvio.app.features.watched.WatchedRepository
 import com.nuvio.app.features.watching.application.WatchingState
 import com.nuvio.app.navigation.LocalUseNativeNavigation
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.map
@@ -82,7 +95,38 @@ fun CatalogScreen(
     onPosterLongClick: ((MetaPreview) -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
-    val uiState by CatalogRepository.uiState.collectAsStateWithLifecycle()
+    val browseState by CatalogRepository.uiState.collectAsStateWithLifecycle()
+    val addonsState by AddonRepository.uiState.collectAsStateWithLifecycle()
+    val supportsSearch = remember(target, addonsState) {
+        target is CatalogTarget.Addon && addonsState.addons.any { addon ->
+            val manifest = addon.manifest ?: return@any false
+            manifest.transportUrl == target.manifestUrl && manifest.catalogs.any { catalog ->
+                catalog.id == target.catalogId && catalog.type == target.contentType &&
+                    catalog.extra.any { it.name == "search" } &&
+                    catalog.extra.none {
+                        it.isRequired && it.name != "search" &&
+                            !(it.name == "genre" && !target.genre.isNullOrBlank())
+                    }
+            }
+        }
+    }
+    val searchRepository = remember(target) { CatalogStateRepository() }
+    val searchState by searchRepository.uiState.collectAsStateWithLifecycle()
+    var searchOpen by rememberSaveable(target) { mutableStateOf(false) }
+    var searchText by rememberSaveable(target) { mutableStateOf("") }
+    var submittedQuery by remember(target) { mutableStateOf("") }
+    val query = searchText.trim()
+    val remoteQuery = query.takeIf { supportsSearch && it.isNotEmpty() }
+    val localFilter = remoteQuery == null && query.isNotEmpty()
+    val repository = if (remoteQuery != null) searchRepository else CatalogRepository
+    val uiState = when {
+        remoteQuery == null -> browseState
+        remoteQuery != submittedQuery -> CatalogUiState(isLoading = true)
+        else -> searchState
+    }
+    val visibleItems = remember(uiState.items, query, localFilter) {
+        if (localFilter) uiState.items.filter { it.name.contains(query, ignoreCase = true) } else uiState.items
+    }
     val homeCatalogSettingsUiState by HomeCatalogSettingsRepository.uiState.collectAsStateWithLifecycle()
     val posterCardStyle = rememberPosterCardStyleUiState()
     val networkStatusUiState by NetworkStatusRepository.uiState.collectAsStateWithLifecycle()
@@ -99,10 +143,12 @@ fun CatalogScreen(
             target = target,
         )
     }
-    val gridState = rememberLazyGridState(
+    val browseGridState = rememberLazyGridState(
         initialFirstVisibleItemIndex = initialScrollPosition.firstVisibleItemIndex,
         initialFirstVisibleItemScrollOffset = initialScrollPosition.firstVisibleItemScrollOffset,
     )
+    val searchGridState = rememberLazyGridState()
+    val gridState = if (query.isEmpty()) browseGridState else searchGridState
     var headerHeightPx by remember { mutableIntStateOf(0) }
     var observedOfflineState by remember { mutableStateOf(false) }
 
@@ -112,8 +158,27 @@ fun CatalogScreen(
         )
     }
 
-    LaunchedEffect(gridState, target, homeCatalogSettingsUiState.hideUnreleasedContent) {
-        snapshotFlow { gridState.firstVisibleItemIndex to gridState.firstVisibleItemScrollOffset }
+    DisposableEffect(searchRepository) {
+        onDispose { searchRepository.clear() }
+    }
+
+    LaunchedEffect(target, remoteQuery, homeCatalogSettingsUiState.hideUnreleasedContent) {
+        if (remoteQuery == null) {
+            searchRepository.clear()
+            submittedQuery = ""
+        } else {
+            delay(300)
+            searchRepository.load(target = target, search = remoteQuery)
+            submittedQuery = remoteQuery
+        }
+    }
+
+    LaunchedEffect(query) {
+        if (query.isNotEmpty()) searchGridState.scrollToItem(0)
+    }
+
+    LaunchedEffect(browseGridState, target, homeCatalogSettingsUiState.hideUnreleasedContent) {
+        snapshotFlow { browseGridState.firstVisibleItemIndex to browseGridState.firstVisibleItemScrollOffset }
             .distinctUntilChanged()
             .collect { (index, offset) ->
                 CatalogRepository.saveScrollPosition(
@@ -124,7 +189,8 @@ fun CatalogScreen(
             }
     }
 
-    LaunchedEffect(gridState, uiState.canLoadMore, uiState.isLoading) {
+    LaunchedEffect(gridState, repository, localFilter, uiState.canLoadMore, uiState.isLoading) {
+        if (localFilter) return@LaunchedEffect
         snapshotFlow { gridState.layoutInfo }
             .map { layoutInfo ->
                 val lastVisible = layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1
@@ -133,11 +199,11 @@ fun CatalogScreen(
             .distinctUntilChanged()
             .filter { it && uiState.canLoadMore && !uiState.isLoading }
             .collect {
-                CatalogRepository.loadMore()
+                repository.loadMore()
             }
     }
 
-    LaunchedEffect(networkStatusUiState.condition, target) {
+    LaunchedEffect(networkStatusUiState.condition, target, remoteQuery) {
         when (networkStatusUiState.condition) {
             NetworkCondition.NoInternet,
             NetworkCondition.ServersUnreachable,
@@ -152,6 +218,9 @@ fun CatalogScreen(
                     target = target,
                     force = true,
                 )
+                if (remoteQuery != null && remoteQuery == submittedQuery) {
+                    searchRepository.load(target = target, force = true, search = remoteQuery)
+                }
             }
 
             NetworkCondition.Unknown,
@@ -181,7 +250,7 @@ fun CatalogScreen(
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
                 verticalArrangement = Arrangement.spacedBy(18.dp),
             ) {
-                if (uiState.items.isEmpty() && uiState.isLoading) {
+                if (visibleItems.isEmpty() && uiState.isLoading) {
                     items(columns * 3) {
                         SkeletonPoster(
                             modifier = Modifier.fillMaxWidth(),
@@ -189,23 +258,21 @@ fun CatalogScreen(
                             showLabels = !posterCardStyle.hideLabelsEnabled,
                         )
                     }
-                } else if (uiState.items.isEmpty()) {
+                } else if (visibleItems.isEmpty()) {
                     item(span = { GridItemSpan(maxLineSpan) }) {
                         CatalogEmptyState(
                             errorMessage = uiState.errorMessage,
+                            isSearching = query.isNotEmpty(),
                             networkCondition = networkStatusUiState.condition,
                             onRetry = {
                                 NetworkStatusRepository.requestRefresh(force = true)
-                                CatalogRepository.load(
-                                    target = target,
-                                    force = true,
-                                )
+                                repository.load(target = target, force = true, search = remoteQuery)
                             },
                         )
                     }
                 } else {
                     items(
-                        items = uiState.items.withDuplicateSafeLazyKeys { item -> item.stableKey() },
+                        items = visibleItems.withDuplicateSafeLazyKeys { item -> item.stableKey() },
                         key = { item -> item.lazyKey },
                     ) { keyedItem ->
                         val item = keyedItem.value
@@ -222,9 +289,18 @@ fun CatalogScreen(
                             onLongClick = onPosterLongClick?.let { { it(item) } },
                         )
                     }
-                    if (uiState.isLoading) {
-                        item(span = { GridItemSpan(maxLineSpan) }) {
-                            CatalogLoadingFooter()
+                }
+                if (visibleItems.isNotEmpty() && uiState.isLoading) {
+                    item(span = { GridItemSpan(maxLineSpan) }) {
+                        CatalogLoadingFooter()
+                    }
+                }
+                if (localFilter && uiState.canLoadMore && !uiState.isLoading) {
+                    item(span = { GridItemSpan(maxLineSpan) }) {
+                        Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                            TextButton(onClick = CatalogRepository::loadMore) {
+                                Text(stringResource(Res.string.catalog_search_load_more))
+                            }
                         }
                     }
                 }
@@ -235,6 +311,13 @@ fun CatalogScreen(
                 subtitle = subtitle,
                 modifier = Modifier.onSizeChanged { headerHeightPx = it.height },
                 onBack = onBack,
+                searchOpen = searchOpen,
+                searchText = searchText,
+                onSearchTextChange = { searchText = it },
+                onToggleSearch = {
+                    searchOpen = !searchOpen
+                    if (!searchOpen) searchText = ""
+                },
             )
         }
     }
@@ -245,51 +328,90 @@ private fun CatalogHeader(
     title: String,
     subtitle: String,
     onBack: () -> Unit,
+    searchOpen: Boolean,
+    searchText: String,
+    onSearchTextChange: (String) -> Unit,
+    onToggleSearch: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    if (LocalUseNativeNavigation.current) {
-        Box(
-            modifier = modifier
-                .fillMaxWidth()
-                .windowInsetsPadding(WindowInsets.statusBars)
-                .height(44.dp),
-        )
-        return
+    val nativeNavigation = LocalUseNativeNavigation.current
+    val headerInsets = if (nativeNavigation) {
+        Modifier.windowInsetsPadding(WindowInsets.statusBars)
+    } else {
+        Modifier.padding(top = 52.dp, bottom = 12.dp)
     }
-
     Column(
         modifier = modifier
             .fillMaxWidth()
             .background(MaterialTheme.colorScheme.background)
-            .padding(horizontal = 16.dp)
-            .padding(top = 52.dp, bottom = 12.dp),
+            .then(headerInsets)
+            .padding(horizontal = 16.dp),
     ) {
-        NuvioBackButton(
-            onClick = onBack,
-            modifier = Modifier
-                .size(40.dp),
-            containerColor = MaterialTheme.colorScheme.surface,
-            contentColor = MaterialTheme.colorScheme.onSurface,
-            iconSize = 24.dp,
-        )
-        Spacer(modifier = Modifier.height(16.dp))
-        Text(
-            text = title,
-            style = MaterialTheme.typography.displaySmall,
-            color = MaterialTheme.colorScheme.onBackground,
-            maxLines = 2,
-            overflow = TextOverflow.Ellipsis,
-        )
-        if (subtitle.isNotBlank()) {
-            Spacer(modifier = Modifier.height(6.dp))
+        Box(modifier = Modifier.fillMaxWidth().height(if (nativeNavigation) 44.dp else 40.dp)) {
+            if (!nativeNavigation) {
+                NuvioBackButton(
+                    onClick = onBack,
+                    modifier = Modifier.size(40.dp),
+                    containerColor = MaterialTheme.colorScheme.surface,
+                    contentColor = MaterialTheme.colorScheme.onSurface,
+                    iconSize = 24.dp,
+                )
+            }
+            IconButton(
+                onClick = onToggleSearch,
+                modifier = Modifier.align(Alignment.CenterEnd),
+            ) {
+                Icon(
+                    imageVector = if (searchOpen) Icons.Rounded.Close else Icons.Rounded.Search,
+                    contentDescription = stringResource(
+                        if (searchOpen) Res.string.action_close else Res.string.catalog_search_placeholder,
+                    ),
+                )
+            }
+        }
+        if (!nativeNavigation) {
+            Spacer(modifier = Modifier.height(16.dp))
             Text(
-                text = subtitle,
-                style = MaterialTheme.typography.bodyMedium.copy(
-                    fontSize = 14.sp,
-                    fontWeight = FontWeight.Medium,
-                ),
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                text = title,
+                style = MaterialTheme.typography.displaySmall,
+                color = MaterialTheme.colorScheme.onBackground,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
             )
+            if (subtitle.isNotBlank()) {
+                Spacer(modifier = Modifier.height(6.dp))
+                Text(
+                    text = subtitle,
+                    style = MaterialTheme.typography.bodyMedium.copy(
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Medium,
+                    ),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+        if (searchOpen) {
+            val focusRequester = remember { FocusRequester() }
+            Spacer(modifier = Modifier.height(12.dp))
+            NuvioInputField(
+                value = searchText,
+                onValueChange = onSearchTextChange,
+                placeholder = stringResource(Res.string.catalog_search_placeholder),
+                modifier = Modifier.fillMaxWidth().focusRequester(focusRequester),
+                trailingContent = if (searchText.isNotEmpty()) {
+                    {
+                        IconButton(onClick = { onSearchTextChange("") }) {
+                            Icon(
+                                imageVector = Icons.Rounded.Close,
+                                contentDescription = stringResource(Res.string.compose_search_clear),
+                            )
+                        }
+                    }
+                } else {
+                    null
+                },
+            )
+            LaunchedEffect(focusRequester) { focusRequester.requestFocus() }
         }
     }
 }
@@ -375,6 +497,7 @@ private fun CatalogPosterTile(
 private fun CatalogEmptyState(
     errorMessage: String?,
     networkCondition: NetworkCondition,
+    isSearching: Boolean,
     onRetry: (() -> Unit)? = null,
 ) {
     if (
@@ -391,9 +514,15 @@ private fun CatalogEmptyState(
     val loadFailed = !errorMessage.isNullOrBlank()
     HomeEmptyStateCard(
         title = stringResource(
-            if (loadFailed) Res.string.catalog_load_failed_title else Res.string.catalog_empty_title,
+            when {
+                loadFailed -> Res.string.catalog_load_failed_title
+                isSearching -> Res.string.compose_search_empty_no_results_title
+                else -> Res.string.catalog_empty_title
+            },
         ),
-        message = errorMessage ?: stringResource(Res.string.catalog_empty_message),
+        message = errorMessage ?: stringResource(
+            if (isSearching) Res.string.catalog_search_no_matches else Res.string.catalog_empty_message,
+        ),
         actionLabel = if (loadFailed) stringResource(Res.string.action_retry) else null,
         onActionClick = if (loadFailed) onRetry else null,
     )

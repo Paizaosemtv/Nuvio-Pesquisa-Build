@@ -20,12 +20,15 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import nuvio.composeapp.generated.resources.*
 import org.jetbrains.compose.resources.getString
 
-object CatalogRepository {
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+object CatalogRepository : CatalogStateRepository()
+
+open class CatalogStateRepository {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val _uiState = MutableStateFlow(CatalogUiState())
     val uiState: StateFlow<CatalogUiState> = _uiState.asStateFlow()
 
@@ -36,8 +39,9 @@ object CatalogRepository {
     fun load(
         target: CatalogTarget,
         force: Boolean = false,
+        search: String? = null,
     ) {
-        val request = catalogRequest(target)
+        val request = catalogRequest(target, search)
         if (!force && activeRequest == request && (_uiState.value.items.isNotEmpty() || _uiState.value.isLoading)) {
             return
         }
@@ -105,6 +109,7 @@ object CatalogRepository {
                 ).collect { state ->
                     if (activeRequest != request) return@collect
                     CustomPosterUrlRepository.ensureLoaded()
+                    ensureActive()
                     val posterPattern = CustomPosterUrlRepository.patternForScreen(
                         com.nuvio.app.core.poster.CustomPosterScreen.LIBRARY
                     )
@@ -147,6 +152,7 @@ object CatalogRepository {
                         type = target.contentType,
                         catalogId = target.catalogId,
                         genre = target.genre,
+                        search = request.search,
                         skip = requestedSkip.takeIf { it > 0 },
                         forceRefresh = forceRefresh,
                     )
@@ -179,6 +185,7 @@ object CatalogRepository {
                         consecutiveDuplicatePages = if (reset) 0 else current.consecutiveDuplicatePages,
                     )
                     CustomPosterUrlRepository.ensureLoaded()
+                    ensureActive()
                     val posterScreen = when (request.target) {
                         is CatalogTarget.Library -> com.nuvio.app.core.poster.CustomPosterScreen.LIBRARY
                         is CatalogTarget.CollectionSource -> com.nuvio.app.core.poster.CustomPosterScreen.COLLECTIONS
@@ -194,6 +201,7 @@ object CatalogRepository {
                     )
                 },
                 onFailure = { error ->
+                    if (error is CancellationException) throw error
                     if (activeRequest != request) return@fold
 
                     _uiState.value = current.copy(
@@ -207,10 +215,11 @@ object CatalogRepository {
         }
     }
 
-    private fun catalogRequest(target: CatalogTarget): CatalogRequest =
+    private fun catalogRequest(target: CatalogTarget, search: String? = null): CatalogRequest =
         CatalogRequest(
             target = target,
             hideUnreleasedContent = HomeCatalogSettingsRepository.snapshot().hideUnreleasedContent,
+            search = search,
         )
 }
 
@@ -242,4 +251,5 @@ private suspend fun fetchCollectionSourcePage(
 private data class CatalogRequest(
     val target: CatalogTarget,
     val hideUnreleasedContent: Boolean,
+    val search: String?,
 )

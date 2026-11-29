@@ -2556,4 +2556,7 @@
     <string name="settings_playback_page_up_next">A seguir</string>
     <string name="compose_settings_page_layout">Layout</string>
     <string name="settings_group_you">Você</string>
+    <string name="catalog_search_placeholder">Buscar neste catálogo</string>
+    <string name="catalog_search_no_matches">Nenhum título corresponde à busca.</string>
+    <string name="catalog_search_load_more">Carregar mais títulos</string>
 </resources>

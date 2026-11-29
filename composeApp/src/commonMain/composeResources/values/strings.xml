@@ -2574,4 +2574,7 @@
     <string name="subtitle_shadow_opacity">Shadow opacity</string>
     <string name="subtitle_shadow_size">Shadow size</string>
     <string name="subtitle_reset_appearance">Reset appearance</string>
+    <string name="catalog_search_placeholder">Search this catalog</string>
+    <string name="catalog_search_no_matches">No titles match your search.</string>
+    <string name="catalog_search_load_more">Load more titles</string>
 </resources>
