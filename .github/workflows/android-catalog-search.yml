@@ -43,6 +43,34 @@ jobs:
             touch local.properties
           fi
 
+      - name: Configure official Nuvio login
+        run: |
+          has_url=false
+          has_key=false
+          if grep -qE '^[[:space:]]*NUVIO_SUPABASE_URL[[:space:]]*=[[:space:]]*[^[:space:]]' local.properties; then
+            has_url=true
+          fi
+          if grep -qE '^[[:space:]]*NUVIO_SUPABASE_ANON_KEY[[:space:]]*=[[:space:]]*[^[:space:]]' local.properties; then
+            has_key=true
+          fi
+          if [[ "$has_url" != "$has_key" ]]; then
+            echo 'Provide both NUVIO_SUPABASE_URL and NUVIO_SUPABASE_ANON_KEY, or leave both unset.'
+            exit 1
+          fi
+          if [[ "$has_url" == true ]]; then
+            exit 0
+          fi
+
+          backend="https://api.nuvio.tv"
+          discovery="$(curl --fail --silent --show-error --retry 3 --max-time 30 "$backend/.well-known/nuvio")"
+          publishable_key="$(jq -er --arg backend "$backend" '
+            select(.version == 1 and .service == "nuvio" and .backend_url == $backend)
+            | select(.capabilities.email_password_auth == true)
+            | .publishable_key
+            | select(type == "string" and test("^(sb_publishable_[A-Za-z0-9_-]+|[A-Za-z0-9_-]+[.][A-Za-z0-9_-]+[.][A-Za-z0-9_-]+)$"))
+          ' <<< "$discovery")"
+          printf '\nNUVIO_SUPABASE_URL=%s\nNUVIO_SUPABASE_ANON_KEY=%s\n' "$backend" "$publishable_key" >> local.properties
+
       - name: Build signed APK
         run: |
           ./gradlew :androidApp:assembleFullDebug \
